@@ -10,6 +10,17 @@ import (
 type RuntimeContext struct {
 	Buf    []byte
 	Option *Option
+	// path is the copy of the Path which the decoding selects by ( see SetPath ). It is in the context, which is
+	// kept, so that the copy costs no allocation.
+	path Path
+}
+
+// SetPath makes the decoding select the values of p. It selects by a copy of p, as it moves the node of the path it
+// is at: p stays as it is for the next call, after one which fails too, and for the calls which other goroutines make
+// at the same time.
+func (ctx *RuntimeContext) SetPath(p *Path) {
+	ctx.path = *p
+	ctx.Option.Path = &ctx.path
 }
 
 var (
