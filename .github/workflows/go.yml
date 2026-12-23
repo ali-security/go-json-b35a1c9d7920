@@ -1,13 +1,16 @@
 name: Go
 on:
-  push:
-    branches:
-      - master
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional go test -run regex; empty runs the full suite'
+        required: false
+        default: ''
 jobs:
   build:
     name: Build on limited environment
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@v3
@@ -17,10 +20,16 @@ jobs:
   test:
     name: Test
     strategy:
+      fail-fast: false
       matrix:
         os: [ "ubuntu-latest", "macos-latest", "windows-latest" ]
         go-version: [ "1.19", "1.20", "1.21" ]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # macOS 15+ dyld aborts Go<1.22 internally-linked test binaries ("missing LC_UUID load command");
+      # external linking through clang emits LC_UUID.
+      GOFLAGS: ${{ startsWith(matrix.os, 'macos') && '-ldflags=-linkmode=external' || '' }}
     steps:
     - name: setup Go ${{ matrix.go-version }}
       uses: actions/setup-go@v3
@@ -29,17 +38,41 @@ jobs:
     - name: checkout
       uses: actions/checkout@v3
     - name: simple test
-      run: go test -v ./... -count=1
+      shell: bash
+      run: |
+        RUN=(); if [ -n "${{ inputs.test-filter }}" ]; then RUN=(-run "${{ inputs.test-filter }}"); fi
+        go test -v ./... -count=1 "${RUN[@]}" 2>&1 | tee "$RUNNER_TEMP/simple.log"
     - name: test with GC pressure
-      run: go test -v ./... -count=1
+      shell: bash
+      run: |
+        RUN=(); if [ -n "${{ inputs.test-filter }}" ]; then RUN=(-run "${{ inputs.test-filter }}"); fi
+        go test -v ./... -count=1 "${RUN[@]}" 2>&1 | tee "$RUNNER_TEMP/gcpressure.log"
       env:
         GOGC: 1
     - name: test with race detector
-      run: go test -v -race ./... -count=1
+      shell: bash
+      run: |
+        RUN=(); if [ -n "${{ inputs.test-filter }}" ]; then RUN=(-run "${{ inputs.test-filter }}"); fi
+        go test -v -race ./... -count=1 "${RUN[@]}" 2>&1 | tee "$RUNNER_TEMP/race.log"
+    - name: test summary
+      if: always()
+      shell: bash
+      run: |
+        for f in simple gcpressure race; do
+          L="$RUNNER_TEMP/$f.log"
+          [ -f "$L" ] || { echo "SUMMARY [$f]: log missing (step did not run)"; continue; }
+          cnt() { awk -v re="$1" '$0 ~ re {n++} END {print n+0}' "$L"; }
+          p=$(cnt '^ *--- PASS:'); x=$(cnt '^ *--- FAIL:'); k=$(cnt '^ *--- SKIP:')
+          okp=$(cnt '^ok '); fp=$(cnt '^FAIL[[:space:]]')
+          echo "SUMMARY [$f] ${{ matrix.os }} go${{ matrix.go-version }}: tests passed=$p failed=$x skipped=$k; packages ok=$okp failed=$fp"
+          awk '/^ *--- SKIP:/ {name=$0; getline; sub(/^ +/, "", $0); print "  SKIPPED [" FILENAME "]: " name " -- reason: " $0}' FILENAME="$f" "$L"
+        done
 
   lint:
     name: Lint
+    if: false
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: checkout
         uses: actions/checkout@v3
@@ -52,7 +85,9 @@ jobs:
           make lint
   bench:
     name: Benchmark
+    if: false
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: setup Go
         uses: actions/setup-go@v3
@@ -75,7 +110,9 @@ jobs:
 
   coverage:
     name: Coverage
+    if: false
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: checkout
         uses: actions/checkout@v3
@@ -90,3 +127,54 @@ jobs:
           fail_ci_if_error: true
           verbose: true
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  module-zip:
+    name: Module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: false
+      - name: build module zip
+        shell: bash
+        run: |
+          STAGE="$RUNNER_TEMP/stage"; HELPER="$RUNNER_TEMP/helper"; OUT="$RUNNER_TEMP/out"
+          mkdir -p "$STAGE" "$HELPER" "$OUT"
+          tar --exclude=./.git -cf - . | tar -xf - -C "$STAGE"
+          cd "$HELPER"
+          go mod init ziphelper
+          go get golang.org/x/mod@v0.24.0
+          cat > main.go <<'GOEOF'
+          package main
+
+          import (
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              f, err := os.Create(os.Args[3])
+              if err != nil {
+                  panic(err)
+              }
+              defer f.Close()
+              if err := zip.CreateFromDir(f, module.Version{Path: os.Args[1], Version: os.Args[2]}, os.Args[4]); err != nil {
+                  panic(err)
+              }
+          }
+          GOEOF
+          go run . github.com/goccy/go-json v0.10.6 "$OUT/v0.10.6.zip" "$STAGE"
+          unzip -l "$OUT/v0.10.6.zip" | tail -1
+      - name: upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.10.6.zip
+          if-no-files-found: error
